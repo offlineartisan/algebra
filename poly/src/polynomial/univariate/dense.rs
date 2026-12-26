@@ -1,7 +1,7 @@
 //! A dense univariate polynomial represented in coefficient form.
 use crate::{
-    univariate::{DenseOrSparsePolynomial, SparsePolynomial},
     DenseUVPolynomial, EvaluationDomain, Evaluations, GeneralEvaluationDomain, Polynomial,
+    univariate::{DenseOrSparsePolynomial, SparsePolynomial},
 };
 use ark_ff::{FftField, Field, Zero};
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
@@ -57,11 +57,54 @@ const MIN_ELEMENTS_PER_THREAD: usize = 16;
 
 impl<F: Field> DensePolynomial<F> {
     #[inline]
-    // Horner's method for polynomial evaluation
+    // Evaluates a polynomial using 4-way Estrin-Horner (four independent
+    // Horner chains stepped by `point^4`, combined with Estrin's scheme),
+    // falling back to plain Horner for short slices.
     fn horner_evaluate(poly_coeffs: &[F], point: &F) -> F {
-        poly_coeffs
-            .iter()
-            .rfold(F::zero(), move |result, coeff| result * point + coeff)
+        if poly_coeffs.len() < 16 {
+            return poly_coeffs
+                .iter()
+                .rfold(F::zero(), move |result, coeff| result * point + coeff);
+        }
+
+        let x2 = point.square();
+        let x4 = x2.square();
+
+        let chunks = poly_coeffs.chunks_exact(4);
+        let rem = chunks.remainder();
+        let mut a0 = rem.first().copied().unwrap_or_else(F::zero);
+        let mut a1 = rem.get(1).copied().unwrap_or_else(F::zero);
+        let mut a2 = rem.get(2).copied().unwrap_or_else(F::zero);
+        let mut a3 = F::zero();
+
+        let mut iter = chunks.rev();
+        if rem.is_empty() {
+            if let Some(last) = iter.next() {
+                a0 = last[0];
+                a1 = last[1];
+                a2 = last[2];
+                a3 = last[3];
+            }
+        }
+
+        for chunk in iter {
+            a0 *= &x4;
+            a0 += &chunk[0];
+            a1 *= &x4;
+            a1 += &chunk[1];
+            a2 *= &x4;
+            a2 += &chunk[2];
+            a3 *= &x4;
+            a3 += &chunk[3];
+        }
+
+        a1 *= point;
+        a0 += &a1;
+        a3 *= point;
+        a2 += &a3;
+        a2 *= &x2;
+        a0 += &a2;
+        a0
     }
 
     #[cfg(not(feature = "parallel"))]
@@ -706,7 +749,7 @@ impl_op!(Div, div, FftField);
 
 #[cfg(test)]
 mod tests {
-    use crate::{polynomial::univariate::*, GeneralEvaluationDomain};
+    use crate::{GeneralEvaluationDomain, polynomial::univariate::*};
     use ark_ff::{Fp64, MontBackend, MontConfig};
     use ark_ff::{One, UniformRand};
     use ark_std::{rand::Rng, test_rng};
@@ -1482,5 +1525,31 @@ mod tests {
 
         // Ensure the polynomial is not zero (as it has non-zero coefficients)
         assert!(!poly1.is_zero());
+    }
+
+    #[test]
+    fn test_estrin_horner_evaluate_matches_naive_across_lengths() {
+        use ark_std::UniformRand;
+        use ark_test_curves::bls12_381::Fr;
+
+        let rng = &mut test_rng();
+        let lengths = (0..=32).chain([63, 64, 65, 255, 256, 257, 1023, 1024, 1025]);
+        for len in lengths {
+            let coeffs: Vec<Fr> = (0..len).map(|_| Fr::rand(rng)).collect();
+            let poly = DensePolynomial::from_coefficients_vec(coeffs.clone());
+            for point in [Fr::zero(), Fr::one(), -Fr::one(), Fr::rand(rng)] {
+                let naive = coeffs.iter().rfold(Fr::zero(), |acc, c| acc * point + c);
+                assert_eq!(
+                    DensePolynomial::horner_evaluate(&coeffs, &point),
+                    naive,
+                    "horner_evaluate mismatch at len={len}"
+                );
+                assert_eq!(
+                    poly.evaluate(&point),
+                    naive,
+                    "evaluate mismatch at len={len}"
+                );
+            }
+        }
     }
 }
